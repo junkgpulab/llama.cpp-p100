@@ -69,6 +69,8 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nv
 
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  2,  64, 2,  64,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  4, 128, 2,  64,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  6, 192, 3,  64,  64) // GQA6 decode path
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256, 12, 192, 3,  64,  64) // GQA6 decode path
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  8, 256, 2,  64,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256, 16, 256, 2,  64,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256, 32, 256, 2,  64,  64)
@@ -138,6 +140,8 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nv
 
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  2, 128, 3,  64,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  4, 128, 3,  32,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  6, 192, 2,  64,  64) // GQA6 decode path
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256, 12, 192, 2,  64,  64) // GQA6 decode path
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  8, 256, 2,  32, 256)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256, 16, 256, 2,  32, 128)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256, 32, 256, 2,  32,  64)
@@ -1233,6 +1237,51 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     GGML_ABORT("fatal error");
 }
 
+// GGML_CUDA_FATTN_GQA6=1: decode path (Q->ne[1] <= 2) for GQA ratio 6 (e.g. Qwen3.5/3.8 27B: 24 Q heads / 4 KV heads).
+// The default switch picks ncols2 = 2 for ratio 6, so each KV head is streamed 3 times per layer.
+// Here one block covers all 6 Q heads of a KV group (ncols2 = 6), so K/V are read once.
+static bool ggml_cuda_fattn_gqa6_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_FATTN_GQA6");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+template <int DKQ, int DV, bool use_logit_softcap>
+static void launch_fattn_tile_gqa6(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int warp_size = 32;
+    constexpr size_t nbytes_shared = 0;
+    constexpr int ncols2 = 6;
+
+    if (getenv("GGML_CUDA_FATTN_GQA6_DBG")) {
+        static int cnt = 0;
+        if (cnt++ < 2) {
+            fprintf(stderr, "FATTN_GQA6 D=%d Q_heads=%ld KV_heads=%ld gqa_ratio=%ld Q_cols=%ld KV_len=%ld\n",
+                DKQ, (long) Q->ne[2], (long) K->ne[2], (long) (Q->ne[2]/K->ne[2]), (long) Q->ne[1], (long) K->ne[1]);
+        }
+    }
+
+    if (Q->ne[1] == 1) {
+        constexpr int cols_per_block = 6;
+        const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
+        const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+        fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap>;
+        launch_fattn<DV, cols_per_block/ncols2, ncols2>
+            (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, warp_size);
+        return;
+    }
+    constexpr int cols_per_block = 12;
+    const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
+    const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+    fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap>;
+    launch_fattn<DV, cols_per_block/ncols2, ncols2>
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, warp_size);
+}
+
 template <int DKQ, int DV, bool use_logit_softcap>
 static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * KQV  = dst;
@@ -1294,6 +1343,18 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
         }
         GGML_ABORT("flash-attn tile (192/128): expected GQA ratio multiple of 8");
     }
+
+#ifndef GGML_USE_HIP
+    if constexpr (DKQ == 256 && DV == 256) {
+        const ggml_tensor * V = dst->src[2];
+        if (ggml_cuda_fattn_gqa6_enabled() && use_gqa_opt && gqa_ratio % 6 == 0 && Q->ne[1] <= 2 &&
+                K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+                nvidia && fast_fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+            launch_fattn_tile_gqa6<DKQ, DV, use_logit_softcap>(ctx, dst);
+            return;
+        }
+    }
+#endif // GGML_USE_HIP
 
     if constexpr (DKQ <= 512 && DKQ != 320 && DKQ != 192) {
         if (use_gqa_opt && gqa_ratio % 8 == 0) {

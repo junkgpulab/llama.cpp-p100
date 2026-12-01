@@ -10873,6 +10873,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // GQA 6 at head size 256 (Qwen3.5/3.8 27B, e.g. Bonsai 2.5: 24 Q heads / 4 KV heads): the ncols2 = 6 tile path,
+    // taken only with GGML_CUDA_FATTN_GQA6=1 and 1-2 Q columns. kv 18000 is not a multiple of the FA stride (fallback).
+    for (int kv : { 512, 4096, 18176, 18000 }) {
+        for (int nb : { 1, 2, 3 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
+
     // mixed quant and Q1_0 test cases
     // ARC-LAB: q4_0-cache decode kernel (SYCL fattn-dec): Bonsai 27B shape (D 256, 4 KV heads x GQA 6), 1-4 query tokens
     for (int64_t kv : {256, 512, 4096, 16384}) {
